@@ -3,6 +3,8 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .test-tmp-*/
+.test-run-*/
+.docker-client-*/
 .ruff_cache/
 .venv/
 .build-venv/

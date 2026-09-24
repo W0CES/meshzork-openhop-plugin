@@ -16,7 +16,7 @@
           <div class="eyebrow">openHop plugin</div>
           <h1>MeshZork</h1>
         </div>
-        <span class="version">v0.3.1</span>
+        <span class="version">v0.4.0</span>
       </div>
       <span id="global-status" class="status-pill neutral">
         <span class="status-dot"></span>Loading
@@ -58,7 +58,7 @@
           <div class="form-grid three">
             <label>Maximum active players
               <input id="max_active_players" type="number" min="1" max="20" step="1" required>
-              <small>Players beyond this limit receive a brief busy response.</small>
+              <small>Players beyond this limit enter the waiting queue.</small>
             </label>
             <label>Inactivity timeout (minutes)
               <input id="active_player_timeout_minutes" type="number" min="1" max="1440" step="1" required>
@@ -67,6 +67,18 @@
             <label>Keep inactive saves (days)
               <input id="save_retention_days" type="number" min="1" max="3650" step="1" required>
               <small>Older saved games are permanently removed when MeshZork next handles a command.</small>
+            </label>
+            <label>Maximum queued players
+              <input id="queue_max" type="number" min="0" max="100" step="1" required>
+              <small>Use zero to disable the waiting queue.</small>
+            </label>
+            <label>Turn offer timeout (minutes)
+              <input id="queue_offer_timeout_minutes" type="number" min="1" max="1440" step="1" required>
+              <small>How long a queued player has to claim an available turn.</small>
+            </label>
+            <label>First reply delay (seconds)
+              <input id="reply_settle_seconds" type="number" min="0" max="10" step="0.5" required>
+              <small>A short pause helps radio acknowledgements settle before the reply.</small>
             </label>
           </div>
         </section>

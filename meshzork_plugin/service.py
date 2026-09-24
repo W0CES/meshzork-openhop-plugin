@@ -17,7 +17,7 @@ from .meshcore_client import IncomingMessage, MeshCoreClient
 from .zork import YazmRunner, ZorkStore
 
 logger = logging.getLogger(__name__)
-_NUMBERED_PAGE = re.compile(r"^\d+/\d+\s")
+_NUMBERED_PAGE = re.compile(r"(?:^\d+/\d+\s|\s1/\d+\.\.\.$)")
 
 
 class GameHandler(Protocol):
@@ -33,8 +33,13 @@ class MeshZorkService:
 
     async def run(self) -> None:
         self._register_signals()
-        await self.meshcore.run(self.handle_message, self.stop_event)
-        await self.meshcore.close()
+        notifier = asyncio.create_task(self._queue_notifier())
+        try:
+            await self.meshcore.run(self.handle_message, self.stop_event)
+        finally:
+            notifier.cancel()
+            await asyncio.gather(notifier, return_exceptions=True)
+            await self.meshcore.close()
 
     async def handle_message(self, message: IncomingMessage) -> None:
         if message.txt_type != 0:
@@ -65,12 +70,15 @@ class MeshZorkService:
             timestamp=message.timestamp,
         )
         if response is not None:
+            if self.settings.reply_settle_seconds:
+                await asyncio.sleep(self.settings.reply_settle_seconds)
             sent = await self.meshcore.send_text(
                 message.sender_prefix,
                 fit_utf8(response, self.settings.max_reply_bytes),
             )
-            if sent and _NUMBERED_PAGE.match(response):
+            if sent and _NUMBERED_PAGE.search(response):
                 await self._send_followup_pages(message.sender_prefix, sender_id)
+        await self._offer_waiting_players()
 
     async def _send_followup_pages(self, recipient: bytes, sender_id: str) -> None:
         take_pages = getattr(self.game, "take_pending_pages", None)
@@ -90,6 +98,38 @@ class MeshZorkService:
             if callable(requeue_pages):
                 await asyncio.to_thread(requeue_pages, sender_id, pages[index:])
             break
+
+    async def _queue_notifier(self) -> None:
+        while not self.stop_event.is_set():
+            await self._offer_waiting_players()
+            try:
+                await asyncio.wait_for(
+                    self.stop_event.wait(), timeout=self.settings.queue_poll_seconds
+                )
+            except TimeoutError:
+                pass
+
+    async def _offer_waiting_players(self) -> None:
+        take_offers = getattr(self.game, "take_queue_offers", None)
+        requeue_offer = getattr(self.game, "requeue_offer", None)
+        if not callable(take_offers):
+            return
+        sender_ids = await asyncio.to_thread(take_offers)
+        minutes = max(1, self.settings.queue_offer_timeout_seconds // 60)
+        notice = (
+            f"Your MeshZork turn is ready. Reply within {minutes} minutes or your place "
+            "returns to the queue."
+        )
+        for sender_id in sender_ids:
+            try:
+                recipient = bytes.fromhex(sender_id)
+            except ValueError:
+                logger.warning("Ignoring invalid queued sender id=%s", sender_id)
+                continue
+            if await self.meshcore.send_text(recipient, notice):
+                continue
+            if callable(requeue_offer):
+                await asyncio.to_thread(requeue_offer, sender_id)
 
     def _register_signals(self) -> None:
         loop = asyncio.get_running_loop()
@@ -124,6 +164,8 @@ async def _async_main() -> int:
         active_player_timeout_seconds=settings.active_player_timeout_seconds,
         busy_notice_ttl_seconds=settings.busy_notice_ttl_seconds,
         save_retention_seconds=settings.save_retention_days * 86400,
+        queue_max=settings.queue_max,
+        queue_offer_timeout_seconds=settings.queue_offer_timeout_seconds,
     )
     await MeshZorkService(settings, meshcore, game).run()
     return 0

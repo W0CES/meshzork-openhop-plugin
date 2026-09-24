@@ -26,9 +26,12 @@ product. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - persists sessions across plugin and repeater restarts;
 - ignores duplicate radio deliveries using sender, timestamp, and command hash;
 - divides long output into numbered UTF-8 responses of at most 145 bytes and
-  automatically sends up to four pages with a radio-friendly pause;
+  automatically sends up to four pages with clear `1/3...` and `3/3 END`
+  markers plus a radio-friendly pause;
+- normalizes phone-entered Unicode and offers `RESEND` when a packet is missed;
 - suppresses the repetitive score/move status bar to save airtime (`SCORE` still works);
-- permits three active players, releasing a slot after 15 minutes of inactivity;
+- permits three active players, maintains a persistent first-in/first-out waiting
+  queue, and releases a slot after 15 minutes of inactivity or an explicit `QUIT`;
 - removes saved games after 30 days without activity so storage stays bounded;
 - provides a dashboard settings page for player capacity, inactivity timeout,
   and save retention;
@@ -36,8 +39,9 @@ product. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - runs as a child of `openhop-plugin-manager`, outside the repeater process.
 
 All normal Zork I commands are supported. `NEXT` (or `MORE`) retrieves any page
-remaining after automatic delivery, `RESET` starts a fresh game, and `HELP`
-explains the radio wrapper. Saving and restoring are automatic, so the game's
+remaining after automatic delivery, `RESEND` repeats the previous complete reply,
+`QUIT` safely releases the player's active slot, `RESET` starts a fresh game, and
+`HELP` explains the radio wrapper. Saving and restoring are automatic, so the game's
 interactive `SAVE` and `RESTORE` prompts are replaced with a short explanation.
 
 ## Requirements
@@ -70,7 +74,7 @@ python -m pip install --upgrade build
 python -m build --wheel
 ```
 
-The result is `dist/openhop_meshzork_plugin-0.3.1-py3-none-any.whl`.
+The result is `dist/openhop_meshzork_plugin-0.4.0-py3-none-any.whl`.
 
 ## Releases and openHop catalogue updates
 
@@ -80,8 +84,8 @@ a release, update the version in `pyproject.toml`, `openhop-plugin.json`, and
 push an exact `vMAJOR.MINOR.PATCH` tag that matches all three declarations:
 
 ```bash
-git tag v0.3.1
-git push origin v0.3.1
+git tag v0.4.0
+git push origin v0.4.0
 ```
 
 The **Publish Release Wheel** workflow checks out that tag, rejects noncanonical
@@ -90,11 +94,11 @@ test, then builds and stages a draft GitHub Release. The workflow can also be
 rerun for an existing tag from GitHub's Actions page by supplying the tag in the
 manual-run form. Review the draft and publish it only after all checks pass.
 
-Release `v0.3.1` contains:
+Release `v0.4.0` contains:
 
-- `openhop_meshzork_plugin-0.3.1-py3-none-any.whl` — the installable plugin;
-- `meshzork-v0.3.1-wheel.zip` — a ZIP containing that wheel;
-- `openhop_meshzork_plugin-0.3.1-py3-none-any.whl.sha256` — its digest;
+- `openhop_meshzork_plugin-0.4.0-py3-none-any.whl` — the installable plugin;
+- `meshzork-v0.4.0-wheel.zip` — a ZIP containing that wheel;
+- `openhop_meshzork_plugin-0.4.0-py3-none-any.whl.sha256` — its digest;
 - `meshzork-card.png` — artwork sized for the openHop plugin card;
 - `catalogue-entry.json` — schema-2 metadata with the release URL, source
   revision, plugin identity, version, and wheel checksum.
@@ -196,7 +200,7 @@ Copy the wheel to the Pi, sign in to the openHop dashboard, open **Plugins**, an
 use the local wheel upload. Select:
 
 ```text
-openhop_meshzork_plugin-0.3.1-py3-none-any.whl
+openhop_meshzork_plugin-0.4.0-py3-none-any.whl
 ```
 
 The manager installs it disabled. Open the MeshZork plugin settings and confirm:
@@ -210,9 +214,13 @@ The manager installs it disabled. Open the MeshZork plugin settings and confirm:
   "duplicate_ttl_seconds": 600,
   "auto_page_limit": 4,
   "page_delay_seconds": 2.0,
+  "reply_settle_seconds": 3.5,
   "max_active_players": 3,
   "active_player_timeout_seconds": 900,
   "busy_notice_ttl_seconds": 300,
+  "queue_max": 20,
+  "queue_offer_timeout_seconds": 900,
+  "queue_poll_seconds": 30,
   "save_retention_days": 30,
   "story_path": "",
   "random_seed": 117,
@@ -223,8 +231,8 @@ The manager installs it disabled. Open the MeshZork plugin settings and confirm:
 Save, then enable MeshZork. Enabling starts its service process.
 
 After installation, select **Open** on the MeshZork plugin card to change the
-maximum active players, the inactivity timeout that releases a player slot, and
-the number of days inactive saves are retained. Saving restarts only MeshZork;
+maximum active players, waiting queue size, inactivity and queue-offer timeouts,
+first-reply delay, and the number of days inactive saves are retained. Saving restarts only MeshZork;
 the repeater and other plugins continue running.
 
 The same operation can be performed through openHop's authenticated REST API if
@@ -232,7 +240,7 @@ you already have an API bearer token:
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" \
-  -F "wheel=@openhop_meshzork_plugin-0.3.1-py3-none-any.whl" \
+  -F "wheel=@openhop_meshzork_plugin-0.4.0-py3-none-any.whl" \
   http://127.0.0.1:8000/api/plugins/install
 
 curl -X POST -H "Authorization: Bearer $TOKEN" \
@@ -248,12 +256,15 @@ Treat the bearer token as an administrator credential.
 1. Add the advertised `MeshZork` Companion as a contact in your MeshCore client.
 2. Send it a direct message: `LOOK`.
 3. Expect the Zork I `West of House` response. Numbered follow-up packets arrive
-   automatically. Send `NEXT` only if the last received packet still says `NEXT`.
+   automatically. `...` means more is coming and `END` marks the final packet.
+   Send `NEXT` if automatic delivery stops early, or `RESEND` to repeat the reply.
 4. Send `OPEN MAILBOX`, then `READ LEAFLET`; expect the familiar game responses.
 5. Restart the plugin and send `LOOK` again; the player's location and inventory
    should be preserved.
 6. From a second MeshCore identity, send `LOOK`; it should start independently
    at West of House.
+7. When all active slots are occupied, another identity is placed in the queue
+   and receives a direct message when its turn becomes available.
 
 Useful checks on the Pi:
 

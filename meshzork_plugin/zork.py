@@ -9,12 +9,21 @@ import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import Protocol
 
 import pexpect
 
 from .game import fit_utf8
+
+_INVISIBLE_CHARACTERS = dict.fromkeys(map(ord, "\ufeff\u200b\u200c\u200d\u2060\u00ad"), None)
+
+
+def normalize_command(text: str) -> str:
+    """Normalize phone-entered text without changing the command's meaning."""
+    normalized = unicodedata.normalize("NFKC", text).translate(_INVISIBLE_CHARACTERS)
+    return " ".join(normalized.split())
 
 
 class ZorkEngineError(RuntimeError):
@@ -114,6 +123,8 @@ class ZorkStore:
         active_player_timeout_seconds: int = 900,
         busy_notice_ttl_seconds: int = 300,
         save_retention_seconds: int = 30 * 86400,
+        queue_max: int = 20,
+        queue_offer_timeout_seconds: int = 900,
     ) -> None:
         self.database_path = Path(database_path)
         self.runner = runner
@@ -124,6 +135,8 @@ class ZorkStore:
         self.active_player_timeout_seconds = active_player_timeout_seconds
         self.busy_notice_ttl_seconds = busy_notice_ttl_seconds
         self.save_retention_seconds = save_retention_seconds
+        self.queue_max = queue_max
+        self.queue_offer_timeout_seconds = queue_offer_timeout_seconds
         self._lock = threading.Lock()
         self._initialize()
 
@@ -142,6 +155,8 @@ class ZorkStore:
                     sender_id TEXT PRIMARY KEY,
                     history_json TEXT NOT NULL DEFAULT '[]',
                     pending_json TEXT NOT NULL DEFAULT '[]',
+                    last_reply_json TEXT NOT NULL DEFAULT '[]',
+                    slot_released INTEGER NOT NULL DEFAULT 0,
                     updated_at INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS processed_messages (
@@ -152,12 +167,29 @@ class ZorkStore:
                     sender_id TEXT PRIMARY KEY,
                     sent_at INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS player_queue (
+                    sender_id TEXT PRIMARY KEY,
+                    enqueued_at INTEGER NOT NULL,
+                    offer_expires_at INTEGER NOT NULL DEFAULT 0
+                );
                 """
             )
+            columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(zork_sessions)")
+            }
+            if "last_reply_json" not in columns:
+                connection.execute(
+                    "ALTER TABLE zork_sessions ADD COLUMN last_reply_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "slot_released" not in columns:
+                connection.execute(
+                    "ALTER TABLE zork_sessions ADD COLUMN slot_released INTEGER NOT NULL DEFAULT 0"
+                )
 
     def handle(self, sender_id: str, command: str, *, timestamp: int | None = None) -> str | None:
-        normalized = " ".join(command.strip().split())
-        lower = normalized.lower()
+        normalized = normalize_command(command)
+        lower = normalized.casefold()
         now = int(time.time())
         digest = hashlib.sha256(lower.encode("utf-8")).hexdigest()[:20]
         dedupe_key = f"{sender_id}:{int(timestamp or 0)}:{digest}"
@@ -176,8 +208,12 @@ class ZorkStore:
                 "DELETE FROM busy_notices WHERE sent_at < ?",
                 (now - self.save_retention_seconds,),
             )
+            connection.execute(
+                "DELETE FROM player_queue WHERE enqueued_at < ?",
+                (now - self.save_retention_seconds,),
+            )
             if not self._claim_active_slot(connection, sender_id, now):
-                return self._busy_notice(connection, sender_id, now)
+                return self._queue_notice(connection, sender_id, now)
             try:
                 connection.execute(
                     "INSERT INTO processed_messages(dedupe_key, processed_at) VALUES (?, ?)",
@@ -186,23 +222,33 @@ class ZorkStore:
             except sqlite3.IntegrityError:
                 return None
 
-            history, pending = self._load_session(connection, sender_id, now)
+            history, pending, last_reply = self._load_session(connection, sender_id, now)
             connection.execute(
-                "UPDATE zork_sessions SET updated_at=? WHERE sender_id=?",
+                "UPDATE zork_sessions SET updated_at=?, slot_released=0 WHERE sender_id=?",
                 (now, sender_id),
             )
             connection.execute("DELETE FROM busy_notices WHERE sender_id=?", (sender_id,))
             if lower in {"next", "more"}:
                 return self._next_page(connection, sender_id, history, pending, now)
+            if lower in {"resend", "repeat reply", "repeat response"}:
+                return self._resend(connection, sender_id, history, last_reply, now)
             if lower in {"help", "?"}:
                 return fit_utf8(
                     "Send one Zork command per DM. Replies continue automatically; NEXT retrieves "
-                    "any remaining text. RESET starts over. SAVE is automatic.",
+                    "any remaining text. RESEND repeats the last reply. QUIT saves and releases "
+                    "your turn. RESET starts over. SAVE is automatic.",
                     self.max_reply_bytes,
                 )
             if lower in {"save", "restore"}:
                 return "Your game is saved automatically after every accepted command."
-            if lower in {"quit", "restart", "reset", "new", "/reset", "/new"}:
+            if lower == "quit":
+                connection.execute(
+                    "UPDATE zork_sessions SET pending_json='[]', slot_released=1, updated_at=? "
+                    "WHERE sender_id=?",
+                    (now, sender_id),
+                )
+                return "Game saved. Your player slot is released. Send a command to play again."
+            if lower in {"restart", "reset", "new", "/reset", "/new"}:
                 history = []
                 try:
                     output = self.runner.run(history, sender_id)
@@ -225,20 +271,87 @@ class ZorkStore:
         self, connection: sqlite3.Connection, sender_id: str, now: int
     ) -> bool:
         cutoff = now - self.active_player_timeout_seconds
+        connection.execute(
+            "UPDATE player_queue SET offer_expires_at=0, enqueued_at=? "
+            "WHERE offer_expires_at>0 AND offer_expires_at<=?",
+            (now, now),
+        )
         row = connection.execute(
-            "SELECT updated_at FROM zork_sessions WHERE sender_id=?",
+            "SELECT updated_at, slot_released FROM zork_sessions WHERE sender_id=?",
             (sender_id,),
         ).fetchone()
-        if row is not None and int(row["updated_at"]) >= cutoff:
+        if (
+            row is not None
+            and not int(row["slot_released"])
+            and int(row["updated_at"]) >= cutoff
+        ):
+            connection.execute("DELETE FROM player_queue WHERE sender_id=?", (sender_id,))
             return True
         active_count = connection.execute(
-            "SELECT COUNT(*) FROM zork_sessions WHERE updated_at>=?",
+            "SELECT COUNT(*) FROM zork_sessions WHERE updated_at>=? AND slot_released=0",
             (cutoff,),
         ).fetchone()[0]
-        return int(active_count) < self.max_active_players
+        offered_count = connection.execute(
+            "SELECT COUNT(*) FROM player_queue WHERE offer_expires_at>?",
+            (now,),
+        ).fetchone()[0]
+        queue_row = connection.execute(
+            "SELECT offer_expires_at FROM player_queue WHERE sender_id=?",
+            (sender_id,),
+        ).fetchone()
+        capacity = int(active_count) + int(offered_count) < self.max_active_players
+        if queue_row is not None and int(queue_row["offer_expires_at"]) > now:
+            connection.execute("DELETE FROM player_queue WHERE sender_id=?", (sender_id,))
+            self._activate_session(connection, sender_id)
+            return True
+        first_waiting = connection.execute(
+            "SELECT sender_id FROM player_queue WHERE offer_expires_at=0 "
+            "ORDER BY enqueued_at, sender_id LIMIT 1"
+        ).fetchone()
+        may_claim = first_waiting is None or first_waiting["sender_id"] == sender_id
+        if capacity and may_claim:
+            connection.execute("DELETE FROM player_queue WHERE sender_id=?", (sender_id,))
+            self._activate_session(connection, sender_id)
+            return True
+        return False
+
+    @staticmethod
+    def _activate_session(connection: sqlite3.Connection, sender_id: str) -> None:
+        connection.execute(
+            "UPDATE zork_sessions SET slot_released=0 WHERE sender_id=?", (sender_id,)
+        )
+
+    def _queue_notice(
+        self, connection: sqlite3.Connection, sender_id: str, now: int
+    ) -> str | None:
+        queued = connection.execute(
+            "SELECT 1 FROM player_queue WHERE sender_id=?", (sender_id,)
+        ).fetchone()
+        if queued is None:
+            queue_size = int(connection.execute("SELECT COUNT(*) FROM player_queue").fetchone()[0])
+            if self.queue_max <= 0 or queue_size >= self.queue_max:
+                return self._busy_notice(connection, sender_id, now, queue_full=True)
+            connection.execute(
+                "INSERT INTO player_queue(sender_id, enqueued_at) VALUES (?, ?)",
+                (sender_id, now),
+            )
+        position = int(
+            connection.execute(
+                "SELECT COUNT(*) FROM player_queue WHERE (enqueued_at, sender_id) <= "
+                "(SELECT enqueued_at, sender_id FROM player_queue WHERE sender_id=?)",
+                (sender_id,),
+            ).fetchone()[0]
+        )
+        return self._busy_notice(connection, sender_id, now, position=position)
 
     def _busy_notice(
-        self, connection: sqlite3.Connection, sender_id: str, now: int
+        self,
+        connection: sqlite3.Connection,
+        sender_id: str,
+        now: int,
+        *,
+        position: int | None = None,
+        queue_full: bool = False,
     ) -> str | None:
         row = connection.execute(
             "SELECT sent_at FROM busy_notices WHERE sender_id=?",
@@ -251,26 +364,32 @@ class ZorkStore:
             "ON CONFLICT(sender_id) DO UPDATE SET sent_at=excluded.sent_at",
             (sender_id, now),
         )
+        if queue_full:
+            return "MeshZork and its waiting queue are full. Try again later; your save is safe."
         return (
-            f"MeshZork is busy ({self.max_active_players}/{self.max_active_players}). "
-            "Try again later; your saved game is safe."
+            f"MeshZork is full. You are #{position} in the queue. I will DM when a slot "
+            "opens; your saved game is safe."
         )
 
     def _load_session(
         self, connection: sqlite3.Connection, sender_id: str, now: int
-    ) -> tuple[list[str], list[str]]:
+    ) -> tuple[list[str], list[str], list[str]]:
         row = connection.execute(
-            "SELECT history_json, pending_json FROM zork_sessions WHERE sender_id=?",
+            "SELECT history_json, pending_json, last_reply_json FROM zork_sessions WHERE sender_id=?",
             (sender_id,),
         ).fetchone()
         if row is None:
             connection.execute(
-                "INSERT INTO zork_sessions(sender_id, history_json, pending_json, updated_at) "
-                "VALUES (?, '[]', '[]', ?)",
+                "INSERT INTO zork_sessions(sender_id, history_json, pending_json, "
+                "last_reply_json, slot_released, updated_at) VALUES (?, '[]', '[]', '[]', 0, ?)",
                 (sender_id, now),
             )
-            return [], []
-        return json.loads(row["history_json"]), json.loads(row["pending_json"])
+            return [], [], []
+        return (
+            json.loads(row["history_json"]),
+            json.loads(row["pending_json"]),
+            json.loads(row["last_reply_json"]),
+        )
 
     def _save_response(
         self,
@@ -282,10 +401,27 @@ class ZorkStore:
     ) -> str:
         pages = paginate_text(output or "The game produced no text. Try LOOK.", self.max_reply_bytes)
         connection.execute(
-            "UPDATE zork_sessions SET history_json=?, pending_json=?, updated_at=? WHERE sender_id=?",
-            (json.dumps(history), json.dumps(pages[1:]), now, sender_id),
+            "UPDATE zork_sessions SET history_json=?, pending_json=?, last_reply_json=?, "
+            "slot_released=0, updated_at=? WHERE sender_id=?",
+            (json.dumps(history), json.dumps(pages[1:]), json.dumps(pages), now, sender_id),
         )
         return pages[0]
+
+    def _resend(
+        self,
+        connection: sqlite3.Connection,
+        sender_id: str,
+        history: list[str],
+        last_reply: list[str],
+        now: int,
+    ) -> str:
+        if not last_reply:
+            return "There is no previous reply to resend. Send LOOK or another game command."
+        connection.execute(
+            "UPDATE zork_sessions SET history_json=?, pending_json=?, updated_at=? WHERE sender_id=?",
+            (json.dumps(history), json.dumps(last_reply[1:]), now, sender_id),
+        )
+        return last_reply[0]
 
     def _next_page(
         self,
@@ -344,6 +480,48 @@ class ZorkStore:
                 (json.dumps([*pages, *pending]), now, sender_id),
             )
 
+    def take_queue_offers(self) -> list[str]:
+        """Reserve available player slots for the oldest waiting players."""
+        now = int(time.time())
+        cutoff = now - self.active_player_timeout_seconds
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "UPDATE player_queue SET offer_expires_at=0, enqueued_at=? "
+                "WHERE offer_expires_at>0 AND offer_expires_at<=?",
+                (now, now),
+            )
+            active = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM zork_sessions WHERE updated_at>=? AND slot_released=0",
+                    (cutoff,),
+                ).fetchone()[0]
+            )
+            offered = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM player_queue WHERE offer_expires_at>?", (now,)
+                ).fetchone()[0]
+            )
+            available = max(0, self.max_active_players - active - offered)
+            rows = connection.execute(
+                "SELECT sender_id FROM player_queue WHERE offer_expires_at=0 "
+                "ORDER BY enqueued_at, sender_id LIMIT ?",
+                (available,),
+            ).fetchall()
+            recipients = [str(row["sender_id"]) for row in rows]
+            for sender_id in recipients:
+                connection.execute(
+                    "UPDATE player_queue SET offer_expires_at=? WHERE sender_id=?",
+                    (now + self.queue_offer_timeout_seconds, sender_id),
+                )
+            return recipients
+
+    def requeue_offer(self, sender_id: str) -> None:
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                "UPDATE player_queue SET offer_expires_at=0 WHERE sender_id=?", (sender_id,)
+            )
+
 
 def paginate_text(text: str, max_bytes: int) -> list[str]:
     """Split output into numbered UTF-8-safe radio packets."""
@@ -368,6 +546,9 @@ def paginate_text(text: str, max_bytes: int) -> list[str]:
 
     total = len(bodies)
     return [
-        fit_utf8(f"{index}/{total} {body}" + (" NEXT" if index < total else ""), max_bytes)
+        fit_utf8(
+            f"{body} {index}/{total}" + ("..." if index < total else " END"),
+            max_bytes,
+        )
         for index, body in enumerate(bodies, start=1)
     ]

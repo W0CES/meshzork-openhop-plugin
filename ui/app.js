@@ -11,9 +11,13 @@
     duplicate_ttl_seconds: 600,
     auto_page_limit: 4,
     page_delay_seconds: 2.0,
+    reply_settle_seconds: 3.5,
     max_active_players: 3,
     active_player_timeout_seconds: 900,
     busy_notice_ttl_seconds: 300,
+    queue_max: 20,
+    queue_offer_timeout_seconds: 900,
+    queue_poll_seconds: 30,
     save_retention_days: 30,
     story_path: "",
     random_seed: 117,
@@ -96,6 +100,11 @@
       Math.max(1, Math.round(cfg.active_player_timeout_seconds / 60))
     );
     $("save_retention_days").value = String(cfg.save_retention_days);
+    $("queue_max").value = String(cfg.queue_max);
+    $("queue_offer_timeout_minutes").value = String(
+      Math.max(1, Math.round(cfg.queue_offer_timeout_seconds / 60))
+    );
+    $("reply_settle_seconds").value = String(cfg.reply_settle_seconds);
     currentConfig = cfg;
     formDirty = false;
     renderOverview(cfg);
@@ -115,12 +124,23 @@
       "active_player_timeout_minutes", "Inactivity timeout", 1, 1440
     );
     const retentionDays = integerValue("save_retention_days", "Save retention", 1, 3650);
+    const queueMax = integerValue("queue_max", "Maximum queued players", 0, 100);
+    const offerMinutes = integerValue(
+      "queue_offer_timeout_minutes", "Turn offer timeout", 1, 1440
+    );
+    const replyDelay = Number($("reply_settle_seconds").value.trim());
+    if (!Number.isFinite(replyDelay) || replyDelay < 0 || replyDelay > 10) {
+      throw new Error("First reply delay must be from 0 to 10 seconds.");
+    }
     return {
       ...defaults,
       ...cleanConfig(currentConfig),
       max_active_players: players,
       active_player_timeout_seconds: timeoutMinutes * 60,
-      save_retention_days: retentionDays
+      save_retention_days: retentionDays,
+      queue_max: queueMax,
+      queue_offer_timeout_seconds: offerMinutes * 60,
+      reply_settle_seconds: replyDelay
     };
   }
 
@@ -143,7 +163,14 @@
     }
   }
 
-  ["max_active_players", "active_player_timeout_minutes", "save_retention_days"].forEach((id) => {
+  [
+    "max_active_players",
+    "active_player_timeout_minutes",
+    "save_retention_days",
+    "queue_max",
+    "queue_offer_timeout_minutes",
+    "reply_settle_seconds"
+  ].forEach((id) => {
     $(id).addEventListener("input", () => {
       formDirty = true;
       setStatus("Unsaved changes", "warn");

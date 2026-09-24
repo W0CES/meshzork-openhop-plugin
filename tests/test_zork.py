@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from meshzork_plugin.zork import YazmRunner, ZorkStore, paginate_text
+from meshzork_plugin.zork import YazmRunner, ZorkStore, normalize_command, paginate_text
 
 
 class FakeRunner:
@@ -27,7 +27,7 @@ def test_history_is_persistent_and_independent(tmp_path) -> None:
     runner = FakeRunner()
     game = ZorkStore(database, runner, max_reply_bytes=80)
 
-    assert game.handle("alice", "open mailbox", timestamp=1).startswith("1/")
+    assert "1/" in game.handle("alice", "open mailbox", timestamp=1)
     game.handle("alice", "north", timestamp=2)
     game.handle("bob", "look", timestamp=1)
 
@@ -47,8 +47,9 @@ def test_next_delivers_pending_pages_without_advancing_game(tmp_path) -> None:
     first = game.handle("alice", "look", timestamp=1)
     second = game.handle("alice", "next", timestamp=2)
 
-    assert first.startswith("1/") and first.endswith(" NEXT")
-    assert second.startswith("2/")
+    total = first.rsplit("/", 1)[1].removesuffix("...")
+    assert first.endswith(f"1/{total}...")
+    assert f"2/{total}" in second
     assert len(runner.calls) == 1
     assert len(first.encode("utf-8")) <= 70
     assert len(second.encode("utf-8")) <= 70
@@ -77,6 +78,12 @@ def test_paginate_text_is_utf8_safe() -> None:
     pages = paginate_text("cafe \N{GRINNING FACE} " * 80, 75)
     assert len(pages) > 1
     assert all(len(page.encode("utf-8")) <= 75 for page in pages)
+    assert pages[0].endswith(f"1/{len(pages)}...")
+    assert pages[-1].endswith(f"{len(pages)}/{len(pages)} END")
+
+
+def test_phone_input_is_normalized() -> None:
+    assert normalize_command("  OPEN\u00a0MAIL\u200bBOX  ") == "OPEN MAILBOX"
 
 
 def test_zmachine_status_line_is_removed() -> None:
@@ -146,11 +153,11 @@ def test_active_player_limit_expires_without_losing_saves(tmp_path, monkeypatch)
     game.handle("alice", "north", timestamp=1)
     game.handle("bob", "south", timestamp=2)
 
-    assert game.handle("charlie", "look", timestamp=3).startswith("MeshZork is busy (2/2)")
+    assert "#1 in the queue" in game.handle("charlie", "look", timestamp=3)
     assert game.handle("charlie", "look", timestamp=4) is None
 
     monkeypatch.setattr("meshzork_plugin.zork.time.time", lambda: 2000)
-    assert game.handle("charlie", "look", timestamp=5).startswith("1/")
+    assert "1/" in game.handle("charlie", "look", timestamp=5)
     game.handle("alice", "look", timestamp=6)
     assert runner.calls[-1][0] == ["north", "look"]
 
@@ -169,3 +176,85 @@ def test_inactive_save_expires(tmp_path, monkeypatch) -> None:
     game.handle("alice", "look", timestamp=2)
 
     assert runner.calls[-1][0] == ["look"]
+
+
+def test_resend_repeats_last_reply_after_reopen(tmp_path) -> None:
+    database = tmp_path / "sessions.sqlite3"
+    first_game = ZorkStore(database, FakeRunner(), max_reply_bytes=70)
+    first = first_game.handle("alice", "look", timestamp=1)
+
+    reopened = ZorkStore(database, FakeRunner(), max_reply_bytes=70)
+    assert reopened.handle("alice", "resend", timestamp=2) == first
+
+
+def test_quit_releases_slot_without_erasing_save(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("meshzork_plugin.zork.time.time", lambda: 1000)
+    runner = FakeRunner()
+    game = ZorkStore(tmp_path / "sessions.sqlite3", runner, max_active_players=1)
+    game.handle("alice", "north", timestamp=1)
+    assert "released" in game.handle("alice", "quit", timestamp=2)
+
+    game.handle("bob", "look", timestamp=3)
+    assert game.handle("alice", "south", timestamp=4) is not None
+    monkeypatch.setattr("meshzork_plugin.zork.time.time", lambda: 2000)
+    game.handle("alice", "south", timestamp=5)
+    assert runner.calls[-1][0] == ["north", "south"]
+
+
+def test_queue_offers_are_fifo_and_persistent(tmp_path, monkeypatch) -> None:
+    current = 1000
+    monkeypatch.setattr("meshzork_plugin.zork.time.time", lambda: current)
+    database = tmp_path / "sessions.sqlite3"
+    game = ZorkStore(database, FakeRunner(), max_active_players=1, queue_offer_timeout_seconds=60)
+    game.handle("alice", "look", timestamp=1)
+    assert "#1" in game.handle("bbbbbbbbbbbb", "look", timestamp=2)
+    assert "#2" in game.handle("cccccccccccc", "look", timestamp=3)
+    game.handle("alice", "quit", timestamp=4)
+
+    reopened = ZorkStore(database, FakeRunner(), max_active_players=1, queue_offer_timeout_seconds=60)
+    assert reopened.take_queue_offers() == ["bbbbbbbbbbbb"]
+    assert reopened.handle("bbbbbbbbbbbb", "look", timestamp=5) is not None
+
+
+def test_expired_queue_offer_moves_behind_next_player(tmp_path, monkeypatch) -> None:
+    current = 1000
+    monkeypatch.setattr("meshzork_plugin.zork.time.time", lambda: current)
+    game = ZorkStore(
+        tmp_path / "sessions.sqlite3",
+        FakeRunner(),
+        max_active_players=1,
+        queue_offer_timeout_seconds=60,
+    )
+    game.handle("alice", "look", timestamp=1)
+    game.handle("bbbbbbbbbbbb", "look", timestamp=2)
+    current = 1001
+    game.handle("cccccccccccc", "look", timestamp=3)
+    game.handle("alice", "quit", timestamp=4)
+    assert game.take_queue_offers() == ["bbbbbbbbbbbb"]
+
+    current = 1061
+    assert game.take_queue_offers() == ["cccccccccccc"]
+
+
+def test_old_session_database_is_migrated_without_losing_history(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("meshzork_plugin.zork.time.time", lambda: 1000)
+    database = tmp_path / "sessions.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE zork_sessions (sender_id TEXT PRIMARY KEY, history_json TEXT NOT NULL, "
+            "pending_json TEXT NOT NULL, updated_at INTEGER NOT NULL)"
+        )
+        connection.execute(
+            "INSERT INTO zork_sessions VALUES ('alice', '[\"north\"]', '[]', 1000)"
+        )
+
+    game = ZorkStore(database, FakeRunner())
+    game.handle("alice", "south", timestamp=2)
+    with sqlite3.connect(database) as connection:
+        row = connection.execute(
+            "SELECT history_json, last_reply_json, slot_released FROM zork_sessions "
+            "WHERE sender_id='alice'"
+        ).fetchone()
+    assert json.loads(row[0]) == ["north", "south"]
+    assert json.loads(row[1])
+    assert row[2] == 0
