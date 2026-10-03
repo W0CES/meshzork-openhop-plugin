@@ -94,6 +94,15 @@ def test_zmachine_status_line_is_removed() -> None:
     assert output == "West of House\nThere is a mailbox here."
 
 
+def test_zmachine_command_echoes_are_removed() -> None:
+    output = YazmRunner._clean(
+        "look\r\nLOOK\r\n\r\nWest of House\r\nThere is a mailbox here.\r\n",
+        command="look",
+    )
+
+    assert output == "West of House\nThere is a mailbox here."
+
+
 def test_bundled_python_interpreter_runs_zork(tmp_path) -> None:
     story = Path(str(files("meshzork_plugin").joinpath("assets/zork1.z3")))
     result = subprocess.run(

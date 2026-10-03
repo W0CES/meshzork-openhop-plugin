@@ -32,6 +32,8 @@ def main() -> None:
         output = first_store.handle("container-user", "open mailbox", timestamp=1) or ""
         if "Opening the small mailbox reveals a leaflet." not in output:
             raise RuntimeError(f"unexpected Zork output: {output!r}")
+        if output.casefold().startswith("open mailbox"):
+            raise RuntimeError(f"Z-machine command echo leaked into reply: {output!r}")
 
         reopened_store = ZorkStore(settings.database_path, runner)
         reopened_store.handle("container-user", "read leaflet", timestamp=2)
