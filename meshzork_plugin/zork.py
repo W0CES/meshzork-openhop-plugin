@@ -85,8 +85,7 @@ class YazmRunner:
         finally:
             if child is not None and child.isalive():
                 child.close(force=True)
-        last_command = commands[-1] if commands else None
-        return self._clean(output, command=last_command)
+        return self._clean(output)
 
     def _read_turn(self, child: pexpect.spawn) -> str:
         index = child.expect([self._PROMPT, pexpect.EOF, pexpect.TIMEOUT])
@@ -95,7 +94,7 @@ class YazmRunner:
         return child.before or ""
 
     @classmethod
-    def _clean(cls, text: str, *, command: str | None = None) -> str:
+    def _clean(cls, text: str) -> str:
         text = cls._ANSI.sub("", text).replace("\r", "")
         lines = [
             line.rstrip()
@@ -106,12 +105,6 @@ class YazmRunner:
             lines.pop(0)
         while lines and not lines[-1].strip():
             lines.pop()
-        if command:
-            normalized_command = normalize_command(command).casefold()
-            while lines and normalize_command(lines[0]).casefold() == normalized_command:
-                lines.pop(0)
-                while lines and not lines[0].strip():
-                    lines.pop(0)
         return "\n".join(lines).strip()
 
 

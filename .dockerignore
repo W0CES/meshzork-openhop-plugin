@@ -2,10 +2,7 @@
 .github
 .build-venv
 .smoke-venv
-.docker-client-*
 .pytest_cache
-.ruff_cache
-.test-run-*
 .test-tmp-*
 __pycache__
 *.py[cod]

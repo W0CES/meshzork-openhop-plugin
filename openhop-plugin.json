@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "openhop.meshzork",
   "name": "MeshZork",
-  "version": "0.4.1",
+  "version": "0.4.0",
   "description": "Play the MIT-licensed historical Zork I release through MeshCore direct messages.",
   "runtime": {
     "type": "python",

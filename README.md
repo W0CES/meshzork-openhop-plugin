@@ -74,7 +74,7 @@ python -m pip install --upgrade build
 python -m build --wheel
 ```
 
-The result is `dist/openhop_meshzork_plugin-0.4.1-py3-none-any.whl`.
+The result is `dist/openhop_meshzork_plugin-0.4.0-py3-none-any.whl`.
 
 ## Releases and openHop catalogue updates
 
@@ -84,8 +84,8 @@ a release, update the version in `pyproject.toml`, `openhop-plugin.json`, and
 push an exact `vMAJOR.MINOR.PATCH` tag that matches all three declarations:
 
 ```bash
-git tag v0.4.1
-git push origin v0.4.1
+git tag v0.4.0
+git push origin v0.4.0
 ```
 
 The **Publish Release Wheel** workflow checks out that tag, rejects noncanonical
@@ -94,11 +94,11 @@ test, then builds and stages a draft GitHub Release. The workflow can also be
 rerun for an existing tag from GitHub's Actions page by supplying the tag in the
 manual-run form. Review the draft and publish it only after all checks pass.
 
-Release `v0.4.1` contains:
+Release `v0.4.0` contains:
 
-- `openhop_meshzork_plugin-0.4.1-py3-none-any.whl` — the installable plugin;
-- `meshzork-v0.4.1-wheel.zip` — a ZIP containing that wheel;
-- `openhop_meshzork_plugin-0.4.1-py3-none-any.whl.sha256` — its digest;
+- `openhop_meshzork_plugin-0.4.0-py3-none-any.whl` — the installable plugin;
+- `meshzork-v0.4.0-wheel.zip` — a ZIP containing that wheel;
+- `openhop_meshzork_plugin-0.4.0-py3-none-any.whl.sha256` — its digest;
 - `meshzork-card.png` — artwork sized for the openHop plugin card;
 - `catalogue-entry.json` — schema-2 metadata with the release URL, source
   revision, plugin identity, version, and wheel checksum.
@@ -200,7 +200,7 @@ Copy the wheel to the Pi, sign in to the openHop dashboard, open **Plugins**, an
 use the local wheel upload. Select:
 
 ```text
-openhop_meshzork_plugin-0.4.1-py3-none-any.whl
+openhop_meshzork_plugin-0.4.0-py3-none-any.whl
 ```
 
 The manager installs it disabled. Open the MeshZork plugin settings and confirm:
@@ -240,7 +240,7 @@ you already have an API bearer token:
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" \
-  -F "wheel=@openhop_meshzork_plugin-0.4.1-py3-none-any.whl" \
+  -F "wheel=@openhop_meshzork_plugin-0.4.0-py3-none-any.whl" \
   http://127.0.0.1:8000/api/plugins/install
 
 curl -X POST -H "Authorization: Bearer $TOKEN" \
